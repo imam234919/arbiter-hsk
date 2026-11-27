@@ -1,0 +1,23 @@
+{
+  "name": "arbiter-hsk",
+  "version": "1.0.0",
+  "description": "Arbiter — risk-capped autonomous trading agent for HSKSwap (HSK Chain Horizon Hackathon, Track 1)",
+  "main": "index.js",
+  "scripts": {
+    "quote": "tsx src/quote.ts",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx src/quote.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "viem": "^2.58.8"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "type": "module"
+}
