@@ -1,6 +1,15 @@
 # Dependencies
 node_modules/
 
+# Foundry build outputs + broadcast cache (contains sensitive script values)
+out/
+cache/
+*.recovery.lock
+*.recovery.json
+
+# Loop runtime data (observations, decisions, paper portfolio) — local only
+data/
+
 # Secrets — NEVER commit keys
 .keys/
 .env
