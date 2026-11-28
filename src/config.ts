@@ -12,14 +12,26 @@ export const HSK_TESTNET = {
   // Backup: https://thirdweb.com/hashkey-chain-testnet (0.01 HSK/day, Cloudflare Turnstile)
 } as const;
 
-// HSKSwap (Uniswap V3 fork) — testnet factory is the canonical V3 factory address.
-// QuoterV2 / SwapRouter02 testnet addresses are NOT yet published anywhere we
-// could verify — Day-1 price reads use the pool's slot0() directly (no quoter needed).
+// HSKSwap (Uniswap V3 fork) — testnet factory VERIFIED on-chain Day 3
+// (2026-11-28): the dominant swap sender 0xa6914E66690c6794244B5f66a09eAEbf66254237
+// returns factory 0x2dC2c21D1049F786C535bF9d45F999dB5474f3A0, and all 3 tracked
+// pools report it as their factory. The canonical 0x1f98431c... factory
+// returns address(0) for getPool(USDT,WHSK,500) on this testnet — it is NOT
+// the testnet factory (Day-1 note was wrong).
+// SwapRouter02: NO standard SwapRouter02 exists on testnet. 0xa691... is a
+// combined V2+V3 periphery (has multicall, swapExactTokensForTokens,
+// increaseLiquidity, uniswapV3SwapCallback) but NO exactInputSingle /
+// exactInput / exactOutput* selectors; its V2 functions route through V2
+// pairs that do not exist here. Real swaps go through the custom wrapper
+// 0xcc9a739459283cc0d621068bebf5aaf3dafb1568 (trade(address,uint256,uint256)).
+// QuoterV2: NOT found anywhere verifiable — slot0() price reads are the
+// working fallback. ArbiterVaultV2 swaps directly against the pool instead.
 export const HSKSwap_TESTNET = {
-  factory: "0x1f98431c8ad98523631ae4a59f267346ea31f984" as const,
-  // TODO: verify testnet QuoterV2 + SwapRouter02 addresses (HSKSwap app/docs) before live swaps.
+  factory: "0x2dc2c21d1049f786c535bf9d45f999db5474f3a0" as const,
   quoterV2: null as string | null,
   swapRouter02: null as string | null,
+  periphery: "0xa6914e66690c6794244b5f66a09eaebf66254237" as const,
+  tradeWrapper: "0xcc9a739459283cc0d621068bebf5aaf3dafb1568" as const,
 } as const;
 
 export type PoolConfig = {

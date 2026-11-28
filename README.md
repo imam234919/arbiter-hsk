@@ -29,7 +29,9 @@ own signal and the demo says so plainly. No fake profitability.
       No WBTC pool exists. Best pools: `dHSK/dUSDT` (89 txs),
       `USDT/WHSK` fee 500 (135 txs), `mWHSK/mUSDT` (75 txs).
       Testnet QuoterV2 / SwapRouter02 addresses are not published anywhere
-      verifiable yet — Day-1 price reads use the pool's `slot0()` directly.
+      verifiable — Day-1 price reads use the pool's `slot0()` directly.
+      **Day-3 correction: no standard SwapRouter02 exists on this testnet at
+      all** (verified on-chain — see "Status — Day 3" below).
 - [x] Skeleton: `npm run quote` reads live slot0 prices + agent balance (read-only, $0)
 
 ## Status — Day 2 (Sat 29 Nov 2026)
@@ -49,10 +51,82 @@ own signal and the demo says so plainly. No fake profitability.
       rule-based scoring with written rationales, paper trades only
       (Router address still unverified — no on-chain execution yet).
       See `DAY2.md` for the run results.
-- [ ] Live testnet swaps through Vault + NVIDIA NIM rationale (Sun 30 Nov)
+- [x] Live testnet swaps through Vault + NVIDIA NIM rationale — **DONE Day 3, see below**
 - [ ] Chat UI + stop-loss / kill-switch tests (Mon 1 Dec)
 - [ ] Demo video 2–3 min + README polish (Tue 2 Dec)
 - [ ] Submit on DoraHacks, target 09:00 WIB (Wed 3 Dec)
+
+## Status — Day 3 (Sat 28 Nov 2026)
+
+- [x] **Router hunt — CLOSED, with evidence.** There is **no standard
+      SwapRouter02 on HSK testnet**. The dominant swap sender
+      `0xa6914E66690c6794244B5f66a09eAEbf66254237` (20 of the last 25 swaps)
+      has `factory()` → `0x2dC2c21D1049F786C535bF9d45F999dB5474f3A0`
+      (the real testnet factory — all 3 tracked pools report it; the
+      canonical `0x1f98431c…` factory returns `address(0)` for
+      `getPool(USDT,WHSK,500)`, so the Day-1 factory note was wrong) and
+      `WETH9()` → WHSK, but its bytecode contains **no**
+      `exactInputSingle` / `exactInput` / `exactOutput*` selectors — a
+      fork-traced `exactInputSingle` call reverts with ~225 gas and no
+      subcalls. It is a combined V2+V3 periphery (`multicall`,
+      `swapExactTokensForTokens`, `increaseLiquidity`,
+      `uniswapV3SwapCallback`); its V2 functions route through V2 pairs
+      that do not exist on this testnet. Real swaps go through a custom
+      6,063-byte wrapper `0xcc9a739459283cc0d621068bebf5aaf3dafb1568`
+      (`trade(address,uint256,uint256)`). **QuoterV2: not found anywhere
+      verifiable** — `slot0()` price reads remain the working fallback.
+      `debug_traceTransaction` is not allowed on the testnet RPC.
+- [x] **ArbiterVaultV2 deployed to HSK testnet**:
+      `0x7dE07Fc21Ea8E06146B1cd9ce446BceDF6a3bf80`,
+      tx `0x1e561e8d8e42221c7efb4188ae03fba96443bb1941f36de31380dc041667c6ab`
+      (block 36318735). Same caps/accounting/pause/kill/ratchet rules as V1,
+      plus `executeDirectSwap` (direct V3 pool swap, no router) and a
+      `uniswapV3SwapCallback` that verifies the caller via
+      `factory.getPool(token0,token1,fee) == msg.sender` before paying.
+      **5/5 Foundry fork tests pass** (`forge test --fork-url
+      https://testnet.hsk.xyz --match-contract ArbiterVaultV2ForkTest`) —
+      sell 0.001 WHSK → 0.078069 USDT, round-trip buy, fake-pool and
+      oversize-trade rejections. V1 unit tests still **13/13**.
+- [x] **Vault funding — on-chain only, no browser wallet needed.** Direct
+      minting of the mock tokens does NOT work (`mint` reverts "only
+      minter" on mUSDT/dUSDT/dHSK/mWHSK; USDT reverts silently). Funded via
+      the wrap path: 0.05 HSK → WHSK, 0.02 WHSK → Vault V1
+      (tx `0x2623326d…` / `0x9b30593e…`); 0.02 HSK → WHSK, 0.02 WHSK →
+      Vault V2 (tx `0x6c6ddcf1…` / `0x8d306d71…`). The HashPay faucet
+      (`hashpay.tech/faucet`) needs a browser wallet (RainbowKit) and was
+      NOT used — the Vault trades the USDT/WHSK pool and gets USDT by
+      swapping WHSK → USDT. Agent balance after funding: ~0.027 HSK +
+      0.03 WHSK.
+- [x] **Two live testnet swaps through Vault V2 — VERIFIED ON-CHAIN.**
+      Sell 0.001 WHSK → **0.078069125597118455 USDT** (tx
+      `0x567ef1364ff487a33010b06e1ba87e7b34202c8f4195a03ddfdcafcfc9cc9d11`,
+      block 36319536, gas 205,367). Buy back 0.01 USDT →
+      **0.000127963776743416 WHSK** (tx
+      `0x0aa727913f7fe23429870bc238e20db89804cef6a756e1bc1194ca8174ca3eff`,
+      block 36319542, gas 154,766). Both match the fork-test predictions
+      exactly. Vault V2 after: 0.01912796 WHSK + 0.06806912 USDT,
+      high-water mark 0.01912796, drawdown 0. `npm run swap` (simulate →
+      broadcast → verify) does this; `src/swap.ts` calls
+      `executeDirectSwap` with a slot0-derived 3%-slippage
+      `amountOutMinimum`.
+- [x] **NVIDIA NIM wired** (`src/nim.ts`): the loop asks NIM for a
+      second-opinion score + rationale on the top candidate each cycle;
+      any NIM failure falls back to the rule engine (source tagged
+      `"nim"` / `"rules"` in `data/decisions.jsonl`). **Status: NOT
+      callable from the build session** — no key in the environment and a
+      no-key probe to `integrate.api.nvidia.com` timed out after 20 s;
+      the key lives in the parent agent's secure connector flow and must
+      be injected as `NVIDIA_NIM_API_KEY`. `npm run nim-test` confirms
+      the fallback path.
+- [x] **Dashboard v1** (`dashboard/index.html` + `npm run dashboard`):
+      static page that reads LIVE on-chain state in the browser (Vault
+      balances, high-water mark, drawdown, day volume/loss, slot0 prices,
+      `TradeExecuted` events) directly from the public testnet RPC — no
+      backend. `dashboard/data.json` (regenerated by `npm run dashboard`)
+      supplies context: addresses, caps, the two live swaps, loop history.
+      Open `dashboard/index.html` in a browser; it auto-refreshes every 30 s.
+- [x] Loop v1 re-run Day 3 (2 cycles): pools still flat (drift 0.00%),
+      0 signals — correct HOLD. Paper value ~18.9115 USDT.
 
 ## Test-token faucet
 
@@ -68,8 +142,13 @@ own signal and the demo says so plainly. No fake profitability.
 npm install
 npm run quote   # live slot0 prices for the 3 tracked pools + agent balance
 npm run loop -- --iterations 12 --interval 15   # poll, signal, paper-trade
+npm run swap -- --in WHSK --out USDT --amount 0.001 --fee 500  # live swap via Vault V2 (simulate -> broadcast -> verify)
+npm run fund -- --wrap 0.02 --to-vault 0.02 --vault 0x7dE07Fc21Ea8E06146B1cd9ce446BceDF6a3bf80  # wrap HSK -> WHSK, fund a vault
+npm run dashboard  # regenerate dashboard/data.json
+npm run nim-test   # check NIM availability / fallback path
 npm run typecheck
-forge test      # Vault unit tests (13 tests, Foundry)
+forge test --match-contract ArbiterVaultTest   # Vault V1 unit tests (13/13, local)
+forge test --fork-url https://testnet.hsk.xyz --match-contract ArbiterVaultV2ForkTest  # V2 fork tests (5/5)
 ```
 
 Foundry: `contracts/ArbiterVault.sol` + `test/ArbiterVault.t.sol`.

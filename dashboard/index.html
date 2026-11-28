@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arbiter — HSK Chain Horizon Hackathon (Track 1)</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b0e14; color: #e6e9f0; margin: 0; padding: 24px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: #9aa3b2; font-size: 13px; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .card { background: #141926; border: 1px solid #263048; border-radius: 12px; padding: 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; color: #8fd3ff; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td { padding: 5px 4px; border-bottom: 1px solid #1f2739; vertical-align: top; }
+  td:first-child { color: #9aa3b2; width: 46%; }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  .num { font-variant-numeric: tabular-nums; }
+  a { color: #8fd3ff; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #12351f; color: #7ee2a0; }
+  .badge.warn { background: #3a2a10; color: #ffcf7d; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+  .log { font-size: 12.5px; line-height: 1.55; }
+  .log div { border-bottom: 1px solid #1f2739; padding: 6px 0; }
+  .foot { color: #7c8698; font-size: 12px; margin-top: 20px; line-height: 1.6; }
+  button { background: #1d2740; color: #e6e9f0; border: 1px solid #2c3a5c; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button:hover { background: #263252; }
+</style>
+</head>
+<body>
+<h1>Arbiter — autonomous trading agent</h1>
+<div class="sub">HSK Chain Horizon Hackathon · Track 1: AI Agent Trading · HSK Chain Testnet (chain 133) · <span id="updated">loading…</span> · <button id="refresh">Refresh now</button> · auto-refresh 30s</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>Vault V2 — live (direct pool swaps)</h2>
+    <table id="vault2"><tr><td>Loading live on-chain state…</td><td></td></tr></table>
+    <p class="mono" id="vault2addr"></p>
+  </div>
+  <div class="card">
+    <h2>Vault V1 — live (router-based, superseded)</h2>
+    <table id="vault1"><tr><td>Loading…</td><td></td></tr></table>
+    <p class="mono" id="vault1addr"></p>
+  </div>
+  <div class="card">
+    <h2>Pools — live slot0 prices</h2>
+    <table id="pools"><tr><td>Loading…</td><td></td></tr></table>
+  </div>
+  <div class="card">
+    <h2>Risk caps (Vault V2)</h2>
+    <table id="caps"><tr><td>Loading…</td><td></td></tr></table>
+  </div>
+  <div class="card">
+    <h2>Trade log — on-chain (TradeExecuted events)</h2>
+    <div class="log" id="trades">Loading…</div>
+  </div>
+  <div class="card">
+    <h2>Loop — paper trading (rule engine)</h2>
+    <table id="loop"><tr><td>Loading…</td><td></td></tr></table>
+    <div class="log" id="decisions"></div>
+  </div>
+  <div class="card">
+    <h2>NVIDIA NIM — rationale layer</h2>
+    <div class="log" id="nim">Loading…</div>
+  </div>
+  <div class="card">
+    <h2>Live swaps — recorded (Day 3)</h2>
+    <div class="log" id="swaps">Loading…</div>
+  </div>
+</div>
+
+<p class="foot">
+  Testnet only — no mainnet, $0 spent. HSKSwap testnet has NO standard SwapRouter02 (verified on-chain Day 3);
+  ArbiterVaultV2 swaps directly against the pool. Testnet pools are thin and mostly flat, so the loop
+  correctly HOLDs most of the time; the agent seeds its own signal with tiny 0.001-size trades.
+  Faucet drip is 0.1 HSK / 24h. Prize claim would need a mainnet HSK deploy — there is no free source of
+  mainnet HSK (see DAY3.md). Repo: <a href="https://github.com/imam234919/arbiter-hsk">github.com/imam234919/arbiter-hsk</a>
+</p>
+
+<script>
+const RPC = "https://testnet.hsk.xyz";
+const EXPLORER = "https://testnet-explorer.hsk.xyz";
+const Q96 = 2n ** 96n;
+const TRADE_TOPIC = "0x6d2a49dc58cbd626bd59e1de8c53b7f89e2d4593ffa0c77aaadb93d227fb077a";
+const SLOT0 = "0x3850c7bd";
+const BALANCE_OF = "0x70a08231";
+const BASE_BALANCE = "0x38bde791";
+const HWM = "0x1e8410da";
+const DRAWDOWN = "0xb0adf1af";
+const DAY_STATS = "0x7dd69a0e";
+const LIQUIDITY = "0x1a686502";
+let CTX = null;
+
+async function rpc(method, params) {
+  const r = await fetch(RPC, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message);
+  return j.result;
+}
+const padAddr = (a) => a.slice(2).toLowerCase().padStart(64, "0");
+const padUint = (n) => BigInt(n).toString(16).padStart(64, "0");
+async function ethCall(to, data) {
+  const res = await rpc("eth_call", [{ to, data }, "latest"]);
+  return res;
+}
+const u256 = (hex) => BigInt(hex);
+function fmt(b, dec = 18) {
+  const neg = b < 0n;
+  const s = (neg ? -b : b).toString().padStart(dec + 1, "0");
+  const out = s.slice(0, -dec) + "." + s.slice(-dec).replace(/0+$/, "");
+  return (neg ? "-" : "") + (out.endsWith(".") ? out.slice(0, -1) : out);
+}
+function priceFromSqrt(sqrt, dec0, dec1) {
+  const SCALE = 10n ** 18n;
+  const scaled = (sqrt * sqrt * 10n ** BigInt(dec0 - dec1) * SCALE) / (Q96 * Q96);
+  return Number(scaled) / 1e18;
+}
+function decodeTick(word) {
+  let v = BigInt(word);
+  if (v >= 2n ** 255n) v -= 2n ** 256n;
+  return Number(v);
+}
+const short = (a) => a.slice(0, 6) + "…" + a.slice(-4);
+
+async function load() {
+  const now = new Date();
+  document.getElementById("updated").textContent = "last updated " + now.toLocaleString() + " · block " + (await rpc("eth_blockNumber", [])).toString();
+  if (!CTX) {
+    CTX = await (await fetch("data.json")).json();
+    document.getElementById("vault2addr").textContent = "V2 " + CTX.vaults.v2.address;
+    document.getElementById("vault1addr").textContent = "V1 " + CTX.vaults.v1.address;
+    document.getElementById("nim").innerHTML = "<span class='badge warn'>not live in this session</span><br><br>" + CTX.nim.status;
+    document.getElementById("swaps").innerHTML = CTX.liveSwaps.map((s) =>
+      `<div>${s.direction} · ${s.amountIn} → <b>${s.amountOut}</b><br>block ${s.block} · gas ${s.gasUsed}<br><a href="${EXPLORER}/tx/${s.tx}">${short(s.tx)}</a></div>`).join("");
+    const L = CTX.loop;
+    document.getElementById("loop").innerHTML =
+      `<tr><td>Observations logged</td><td class="num">${L.observations}</td></tr>` +
+      `<tr><td>Paper portfolio</td><td class="num">${L.paperPortfolio ? Object.entries(L.paperPortfolio).map(([k, v]) => k + " " + v).join(", ") : "—"}</td></tr>` +
+      `<tr><td>Paper value (USDT)</td><td class="num">~${L.paperValueUSDT}</td></tr>` +
+      `<tr><td>Note</td><td>${L.note}</td></tr>`;
+    document.getElementById("decisions").innerHTML = "<br><b>Recent decisions</b>" +
+      L.recentDecisions.slice(-6).reverse().map((d) =>
+        `<div>${d.ts.slice(0, 19).replace("T", " ")} · ${d.pool} · <b>${d.action}</b> · drift ${d.driftPct}% · score ${d.score} · ${d.source}</div>`).join("");
+  }
+
+  // Pools (live slot0)
+  const poolRows = [];
+  let usdtPerWhsk = null;
+  for (const p of CTX.pools) {
+    const slot = await ethCall(p.address, SLOT0);
+    const sqrt = u256("0x" + slot.slice(2, 66));
+    const tick = decodeTick("0x" + slot.slice(66, 130));
+    const liq = await ethCall(p.address, LIQUIDITY);
+    const dec = { "USDT": 18, "WHSK": 18, "dHSK": 18, "dUSDT": 6, "mWHSK": 18, "mUSDT": 6 };
+    const p1 = priceFromSqrt(sqrt, dec[p.token0], dec[p.token1]);
+    if (p.label === "USDT/WHSK") usdtPerWhsk = 1 / p1;
+    poolRows.push(`<tr><td>${p.label} (fee ${p.fee})</td><td class="num">1 ${p.token0} = ${p1.toFixed(6)} ${p.token1}<br>tick ${tick} · liq ${fmt(u256(liq), 0)}</td></tr>`);
+  }
+  document.getElementById("pools").innerHTML = poolRows.join("");
+
+  // Vault V2 (live)
+  const WHSK = "0xca8aaceec5db1e91b9ed3a344ba026c4a2b3ebf6";
+  const USDT = "0x98b6173a8b7dfc52ce8bc88f1184a918a1ccaa4f";
+  const v2 = CTX.vaults.v2.address;
+  const [w2, u2, base2, hwm2, dd2] = await Promise.all([
+    ethCall(WHSK, BALANCE_OF + padAddr(v2)),
+    ethCall(USDT, BALANCE_OF + padAddr(v2)),
+    ethCall(v2, BASE_BALANCE),
+    ethCall(v2, HWM),
+    ethCall(v2, DRAWDOWN),
+  ]);
+  const w2n = u256(w2), u2n = u256(u2);
+  const valueWhsk = Number(fmt(w2n)) + (usdtPerWhsk ? Number(fmt(u2n)) / usdtPerWhsk : 0);
+  const pnl = valueWhsk - 0.02;
+  document.getElementById("vault2").innerHTML =
+    `<tr><td>WHSK balance</td><td class="num">${fmt(w2n)} WHSK</td></tr>` +
+    `<tr><td>USDT balance</td><td class="num">${fmt(u2n)} USDT</td></tr>` +
+    `<tr><td>Value (WHSK)</td><td class="num">${valueWhsk.toFixed(6)} WHSK</td></tr>` +
+    `<tr><td>P&amp;L vs 0.02 WHSK funded</td><td class="num">${pnl >= 0 ? "+" : ""}${pnl.toFixed(6)} WHSK</td></tr>` +
+    `<tr><td>High-water mark</td><td class="num">${fmt(u256(hwm2))} WHSK</td></tr>` +
+    `<tr><td>Current drawdown</td><td class="num">${fmt(u256(dd2))} WHSK</td></tr>`;
+
+  // Vault V1 (live)
+  const v1 = CTX.vaults.v1.address;
+  const w1 = await ethCall(WHSK, BALANCE_OF + padAddr(v1));
+  const u1 = await ethCall(USDT, BALANCE_OF + padAddr(v1));
+  document.getElementById("vault1").innerHTML =
+    `<tr><td>WHSK balance</td><td class="num">${fmt(u256(w1))} WHSK</td></tr>` +
+    `<tr><td>USDT balance</td><td class="num">${fmt(u256(u1))} USDT</td></tr>` +
+    `<tr><td>Status</td><td>funded, no live swaps (router path broken)</td></tr>`;
+
+  // Caps + today stats (live)
+  const day = Math.floor(Date.now() / 1000 / 86400);
+  const ds = await ethCall(v2, DAY_STATS + padUint(day));
+  const vol = u256("0x" + ds.slice(2, 66));
+  const loss = u256("0x" + ds.slice(66, 130));
+  document.getElementById("caps").innerHTML =
+    `<tr><td>Max trade size</td><td class="num">${CTX.caps.maxTradeSize} WHSK</td></tr>` +
+    `<tr><td>Daily volume limit</td><td class="num">${CTX.caps.dailyVolumeLimit} WHSK (today: ${fmt(vol)})</td></tr>` +
+    `<tr><td>Daily loss limit</td><td class="num">${CTX.caps.dailyLossLimit} WHSK (today: ${fmt(loss)})</td></tr>` +
+    `<tr><td>Max drawdown</td><td class="num">${CTX.caps.maxDrawdown} WHSK</td></tr>`;
+
+  // TradeExecuted events (live)
+  const fromBlock = "0x" + (36318000).toString(16);
+  const logs = await rpc("eth_getLogs", [{ address: [v1, v2], fromBlock, toBlock: "latest", topics: [TRADE_TOPIC] }]);
+  const sym = { "0x98b6173a8b7dfc52ce8bc88f1184a918a1ccaa4f": "USDT", "0xca8aaceec5db1e91b9ed3a344ba026c4a2b3ebf6": "WHSK" };
+  document.getElementById("trades").innerHTML = logs.length === 0
+    ? "No TradeExecuted events yet on either vault."
+    : logs.slice().reverse().map((l) => {
+        const tIn = "0x" + l.topics[1].slice(26);
+        const tOut = "0x" + l.topics[2].slice(26);
+        const amtIn = u256("0x" + l.data.slice(2, 66));
+        const amtOut = u256("0x" + l.data.slice(66, 130));
+        const vault = l.address.toLowerCase() === v2.toLowerCase() ? "V2" : "V1";
+        return `<div>${vault} · ${fmt(amtIn)} ${sym[tIn.toLowerCase()] || short(tIn)} → <b>${fmt(amtOut)} ${sym[tOut.toLowerCase()] || short(tOut)}</b><br>block ${parseInt(l.blockNumber, 16)} · <a href="${EXPLORER}/tx/${l.transactionHash}">${short(l.transactionHash)}</a></div>`;
+      }).join("");
+}
+
+document.getElementById("refresh").addEventListener("click", () => load().catch((e) => {
+  document.getElementById("updated").textContent = "refresh failed: " + e.message;
+}));
+load().catch((e) => { document.getElementById("updated").textContent = "load failed: " + e.message; });
+setInterval(() => load().catch(() => {}), 30000);
+</script>
+</body>
+</html>

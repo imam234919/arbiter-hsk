@@ -6,6 +6,10 @@
   "scripts": {
     "quote": "tsx src/quote.ts",
     "loop": "tsx src/loop.ts",
+    "swap": "tsx src/swap.ts",
+    "fund": "tsx src/fund.ts",
+    "dashboard": "tsx src/dashboard.ts",
+    "nim-test": "tsx src/nim-test.ts",
     "typecheck": "tsc --noEmit",
     "dev": "tsx src/quote.ts"
   },

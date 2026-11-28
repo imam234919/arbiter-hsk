@@ -12,7 +12,8 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { POOLS } from "./config.js";
 import { readAllPools, type PoolQuote } from "./pools.js";
-import { decide, DRIFT_THRESHOLD_PCT, TWAP_WINDOW } from "./strategy.js";
+import { decide, DRIFT_THRESHOLD_PCT, TWAP_WINDOW, twap } from "./strategy.js";
+import { isNimAvailable, scoreWithNIM } from "./nim.js";
 
 const DATA_DIR = "data";
 const OBS_FILE = `${DATA_DIR}/observations.jsonl`;
@@ -93,6 +94,7 @@ async function main() {
   let signals = 0;
 
   console.log(`Arbiter loop v1 — ${iterations} cycles x ${intervalSec}s, TWAP window ${TWAP_WINDOW}, threshold ±${DRIFT_THRESHOLD_PCT}%`);
+  console.log(`NIM rationale: ${isNimAvailable() ? "available (key present)" : "UNAVAILABLE — rule-based fallback (no key in this session)"}`);
   console.log(`Paper portfolio start: ${JSON.stringify(portfolio)}`);
 
   for (let cycle = 1; cycle <= iterations; cycle++) {
@@ -110,13 +112,36 @@ async function main() {
     }
 
     // Evaluate each pool (decision logic lives in strategy.ts).
-    type Candidate = { pool: string; base: string; quote: string; quotePerBase: number; action: "BUY" | "SELL" | "HOLD"; driftPct: number; score: number; rationale: string };
+    type Candidate = { pool: string; base: string; quote: string; quotePerBase: number; action: "BUY" | "SELL" | "HOLD"; driftPct: number; score: number; rationale: string; source: "rules" | "nim" };
     const candidates: Candidate[] = [];
     for (const q of quotes) {
       const { base, quote, quotePerBase } = baseAndQuote(q);
       const d = decide(q.pool, base, quote, history[q.pool], BigInt(q.liquidity));
-      candidates.push({ pool: q.pool, base, quote, quotePerBase, action: d.action, driftPct: d.driftPct, score: d.score, rationale: d.rationale });
+      candidates.push({ pool: q.pool, base, quote, quotePerBase, action: d.action, driftPct: d.driftPct, score: d.score, rationale: d.rationale, source: "rules" });
       if (d.action !== "HOLD") signals++;
+    }
+
+    // NIM second opinion on the single most interesting candidate (largest
+    // |drift|). On any NIM failure the rule rationale stands (source stays
+    // "rules") — the loop never blocks on the LLM.
+    const top = [...candidates].sort((a, b) => Math.abs(b.driftPct) - Math.abs(a.driftPct))[0];
+    if (top) {
+      const nim = await scoreWithNIM({
+        pool: top.pool,
+        base: top.base,
+        quote: top.quote,
+        price: top.quotePerBase,
+        twap: twap(history[top.pool]),
+        driftPct: top.driftPct,
+        liquidity: BigInt(quotes.find((q) => q.pool === top.pool)!.liquidity),
+        ruleAction: top.action,
+        ruleScore: top.score,
+      });
+      if (nim) {
+        top.score = nim.score;
+        top.rationale = `[NIM] ${nim.rationale}`;
+        top.source = "nim";
+      }
     }
 
     // Execute at most one paper trade: the highest-scored non-HOLD candidate.
@@ -165,6 +190,7 @@ async function main() {
           driftPct: Number(c.driftPct.toFixed(4)),
           score: Number(c.score.toFixed(1)),
           rationale: c.rationale,
+          source: c.source,
           paperPortfolio: done ? portfolio : undefined,
         }) + "\n",
       );
