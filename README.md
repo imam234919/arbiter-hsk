@@ -128,6 +128,49 @@ own signal and the demo says so plainly. No fake profitability.
 - [x] Loop v1 re-run Day 3 (2 cycles): pools still flat (drift 0.00%),
       0 signals — correct HOLD. Paper value ~18.9115 USDT.
 
+## Status — Day 4 (Sat 28 Nov 2026, started a day early)
+
+- [x] **Chat UI / controls — DONE.** The dashboard (`dashboard/index.html`)
+      now has a working operator control panel + command log, served by a
+      tiny local server (`npm run control`, http://127.0.0.1:8080, Node
+      built-ins only, localhost-only). Controls: pause/resume the loop,
+      drift threshold (±0.1–5%), trade size, and one-shot Force BUY / SELL /
+      HOLD overrides. The loop (`src/loop.ts`) re-reads `data/control.json`
+      every cycle; an override applies once, then resets to NONE. **Trade
+      size above the on-chain Vault max (0.01 WHSK) is refused with HTTP
+      400** — verified live. Free-text operator notes are logged to the
+      command log (`data/control-log.jsonl`); the loop reads controls, not
+      free text. Verified end-to-end: 2 paused cycles = 0 signals, 0 trades,
+      all HOLD with pause rationales; a Force BUY override executed exactly
+      one paper trade (0.002 WHSK) and was consumed. `src/control.ts` holds
+      the shared types/validation; `src/control-server.ts` the server.
+- [x] **Stop-loss / kill-switch demo — DONE, all 7 steps PASS on-chain.**
+      Scratch Vault `0x3b23F4E60DdaC40710d84940d9d4d1994B88174E` (fresh
+      deploy, same caps as production V2, funded with only 0.002 WHSK;
+      deploy tx `0x18638afb…`). Evidence: `docs/KILLSWITCH_DEMO.md`
+      (reproduce with `npm run killswitch-demo -- --vault <scratch>`).
+      Verified: `setCaps` raise reverts `CapsCanOnlyDecrease()`; `emergencyWithdraw()`
+      before kill reverts `NotKilled()`; `pause()` blocks trades (simulated
+      `PausedVault` + a broadcast that mined **REVERTED**, tx `0x4f06bac7…`,
+      block 36322506); `unpause()` restores trading (live swap 0.001 WHSK →
+      0.078067 USDT, tx `0x21d14b89…`, block 36322510); `kill()` is
+      irreversible and blocks all trades (simulated `KilledVault` + a
+      broadcast mined **REVERTED**, tx `0x4e184eb2…`, block 36322515);
+      `emergencyWithdraw()` after kill returned 100% of funds (WHSK
+      `0xa7b69905…`, USDT `0xdf5eca24…`); Vault drained to 0/0.
+      **Production V2 untouched** — balances identical to Day 3
+      (0.01912796 WHSK + 0.06806912 USDT).
+- [x] **Demo video script — DONE** (`docs/DEMO_SCRIPT.md`): 2–3 min,
+      narration + shot list with exact explorer links and fallback plans.
+      Recording still needs a screen recorder + voice (not doable from the
+      build session).
+- [x] **NVIDIA NIM — still NOT callable from this session** (no key in the
+      environment; rule engine stays primary). Not worked around, per the
+      Day-4 brief.
+- Balances end of Day 4: agent 0.0198 HSK + 0.034 WHSK + 0.078 USDT
+      (recovered from the scratch Vault); Vault V2 unchanged; scratch Vault
+      killed and drained (0/0). Total spend: $0, testnet only.
+
 ## Test-token faucet
 
 - Mock USDT for the `mWHSK/mUSDT` pool: `https://hashpay.tech/faucet`

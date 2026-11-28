@@ -26,6 +26,7 @@
   .foot { color: #7c8698; font-size: 12px; margin-top: 20px; line-height: 1.6; }
   button { background: #1d2740; color: #e6e9f0; border: 1px solid #2c3a5c; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
   button:hover { background: #263252; }
+  input[type="number"], input[type="text"] { background: #0b0e14; color: #e6e9f0; border: 1px solid #2c3a5c; border-radius: 8px; padding: 6px 10px; }
 </style>
 </head>
 <body>
@@ -59,6 +60,28 @@
     <h2>Loop — paper trading (rule engine)</h2>
     <table id="loop"><tr><td>Loading…</td><td></td></tr></table>
     <div class="log" id="decisions"></div>
+  </div>
+  <div class="card">
+    <h2>Control panel — operator (loop steering)</h2>
+    <div id="controlStatus" class="log">Checking control server…</div>
+    <div id="controlForm" style="display:none">
+      <table>
+        <tr><td>Drift threshold (±%)</td><td><input id="ctlThreshold" type="number" min="0.1" max="5" step="0.1" style="width:80px"> <button onclick="applyControl({driftThresholdPct: Number(document.getElementById('ctlThreshold').value)})">Apply</button></td></tr>
+        <tr><td>Trade size (base)</td><td><input id="ctlSize" type="number" min="0.0001" max="0.01" step="0.0001" style="width:80px"> <button onclick="applyControl({tradeSizeBase: Number(document.getElementById('ctlSize').value)})">Apply</button><br><span style="color:#9aa3b2;font-size:12px">Max 0.01 — the on-chain Vault cap. Bigger values are refused.</span></td></tr>
+        <tr><td>Loop</td><td><button id="btnPause" onclick="applyControl({paused: true})">⏸ Pause loop</button> <button id="btnResume" onclick="applyControl({paused: false})">▶ Resume loop</button></td></tr>
+        <tr><td>One-shot override</td><td><button onclick="applyControl({override: 'BUY'})">Force BUY once</button> <button onclick="applyControl({override: 'SELL'})">Force SELL once</button> <button onclick="applyControl({override: 'HOLD'})">Force HOLD once</button> <button onclick="applyControl({override: 'NONE'})">Clear</button><br><span style="color:#9aa3b2;font-size:12px">An override applies to the next loop cycle only, then resets to NONE.</span></td></tr>
+      </table>
+      <div id="controlMsg" class="log" style="margin-top:8px"></div>
+    </div>
+    <p style="color:#9aa3b2;font-size:12px;margin:10px 0 0">These controls steer the <b>loop</b> (paper trading). They never touch the Vault contract and can never exceed its on-chain caps. Vault pause / kill are owner-signed on-chain actions — see <a href="https://github.com/imam234919/arbiter-hsk/blob/main/docs/KILLSWITCH_DEMO.md">kill-switch demo</a>. Controls need the control server: <span class="mono">npm run control</span> then open <span class="mono">http://127.0.0.1:8080</span>.</p>
+  </div>
+  <div class="card">
+    <h2>Operator chat / command log</h2>
+    <div class="log" id="cmdlog">Loading…</div>
+    <div style="margin-top:10px" id="noteForm">
+      <input id="noteText" type="text" maxlength="280" placeholder="Note to the agent log…" style="width:70%;background:#0b0e14;color:#e6e9f0;border:1px solid #2c3a5c;border-radius:8px;padding:6px 10px">
+      <button onclick="sendNote()">Send</button>
+    </div>
   </div>
   <div class="card">
     <h2>NVIDIA NIM — rationale layer</h2>
@@ -218,11 +241,55 @@ async function load() {
       }).join("");
 }
 
+async function refreshControl() {
+  try {
+    const r = await fetch("/api/control");
+    if (!r.ok) throw new Error("control server returned " + r.status);
+    const j = await r.json();
+    const c = j.control;
+    document.getElementById("controlForm").style.display = "";
+    document.getElementById("controlStatus").innerHTML =
+      (c.paused ? "<span class='badge warn'>PAUSED</span>" : "<span class='badge'>RUNNING</span>") +
+      ` &nbsp;drift ±${c.driftThresholdPct}% · trade size ${c.tradeSizeBase} · override ${c.override} · updated ${String(c.updatedAt).slice(0, 19).replace("T", " ")}`;
+    document.getElementById("ctlThreshold").value = c.driftThresholdPct;
+    document.getElementById("ctlSize").value = c.tradeSizeBase;
+    const lr = await fetch("/api/control-log");
+    const lj = await lr.json();
+    document.getElementById("cmdlog").innerHTML = lj.log.length === 0
+      ? "No operator commands yet."
+      : lj.log.slice().reverse().map((e) =>
+          `<div>${String(e.ts).slice(0, 19).replace("T", " ")} · <b>${e.actor}</b> · ${e.kind === "note" ? "note: " : ""}${e.summary}</div>`).join("");
+  } catch (e) {
+    document.getElementById("controlForm").style.display = "none";
+    document.getElementById("controlStatus").innerHTML =
+      "<span class='badge warn'>control server not running</span><br><br>Open this dashboard via <span class='mono'>npm run control</span> (http://127.0.0.1:8080) to enable the controls. The live on-chain data above still works.";
+    document.getElementById("cmdlog").textContent = "Command log unavailable without the control server.";
+  }
+}
+async function applyControl(patch) {
+  const msg = document.getElementById("controlMsg");
+  try {
+    const r = await fetch("/api/control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
+    const j = await r.json();
+    if (!r.ok) { msg.textContent = "Refused: " + (j.errors || []).join("; "); return; }
+    msg.textContent = "Applied: paused=" + j.control.paused + " drift ±" + j.control.driftThresholdPct + "% size " + j.control.tradeSizeBase + " override " + j.control.override;
+    refreshControl();
+  } catch (e) { msg.textContent = "Failed: " + e.message; }
+}
+async function sendNote() {
+  const t = document.getElementById("noteText");
+  if (!t.value.trim()) return;
+  await fetch("/api/note", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: t.value }) });
+  t.value = "";
+  refreshControl();
+}
+
 document.getElementById("refresh").addEventListener("click", () => load().catch((e) => {
   document.getElementById("updated").textContent = "refresh failed: " + e.message;
 }));
 load().catch((e) => { document.getElementById("updated").textContent = "load failed: " + e.message; });
-setInterval(() => load().catch(() => {}), 30000);
+refreshControl();
+setInterval(() => { load().catch(() => {}); refreshControl(); }, 30000);
 </script>
 </body>
 </html>

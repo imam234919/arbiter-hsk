@@ -38,15 +38,17 @@ export function decide(
   quote: string,
   history: number[],
   liquidity: bigint,
+  opts: { driftThresholdPct?: number } = {},
 ): Decision {
+  const threshold = opts.driftThresholdPct ?? DRIFT_THRESHOLD_PCT;
   const price = history[history.length - 1];
   const ref = twap(history);
   const driftPct = ref === 0 ? 0 : ((price - ref) / ref) * 100;
-  const action: Action = driftPct >= DRIFT_THRESHOLD_PCT ? "SELL" : driftPct <= -DRIFT_THRESHOLD_PCT ? "BUY" : "HOLD";
+  const action: Action = driftPct >= threshold ? "SELL" : driftPct <= -threshold ? "BUY" : "HOLD";
   const { score } = scoreCandidate(driftPct, liquidity);
   const rationale =
     action === "HOLD"
-      ? `${pool}: price ${price.toFixed(6)} ${quote}/${base} is ${driftPct.toFixed(2)}% vs ${history.slice(-TWAP_WINDOW).length}-obs TWAP ${ref.toFixed(6)} — inside ±${DRIFT_THRESHOLD_PCT}% band, no edge. HOLD.`
+      ? `${pool}: price ${price.toFixed(6)} ${quote}/${base} is ${driftPct.toFixed(2)}% vs ${history.slice(-TWAP_WINDOW).length}-obs TWAP ${ref.toFixed(6)} — inside ±${threshold}% band, no edge. HOLD.`
       : `${pool}: price ${price.toFixed(6)} ${quote}/${base} is ${driftPct.toFixed(2)}% vs ${history.slice(-TWAP_WINDOW).length}-obs TWAP ${ref.toFixed(6)} — ${action === "SELL" ? "base rich, trim" : "base cheap, accumulate"}. Score ${score.toFixed(0)}/100.`;
   return { action, driftPct, score, rationale };
 }

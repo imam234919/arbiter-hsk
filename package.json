@@ -9,6 +9,8 @@
     "swap": "tsx src/swap.ts",
     "fund": "tsx src/fund.ts",
     "dashboard": "tsx src/dashboard.ts",
+    "control": "tsx src/control-server.ts",
+    "killswitch-demo": "tsx src/killswitch-demo.ts",
     "nim-test": "tsx src/nim-test.ts",
     "typecheck": "tsc --noEmit",
     "dev": "tsx src/quote.ts"

@@ -14,6 +14,13 @@ import { POOLS } from "./config.js";
 import { readAllPools, type PoolQuote } from "./pools.js";
 import { decide, DRIFT_THRESHOLD_PCT, TWAP_WINDOW, twap } from "./strategy.js";
 import { isNimAvailable, scoreWithNIM } from "./nim.js";
+import {
+  loadControl,
+  saveControl,
+  appendControlLog,
+  describeControl,
+  VAULT_MAX_TRADE_SIZE,
+} from "./control.js";
 
 const DATA_DIR = "data";
 const OBS_FILE = `${DATA_DIR}/observations.jsonl`;
@@ -21,7 +28,10 @@ const DECISIONS_FILE = `${DATA_DIR}/decisions.jsonl`;
 const PORTFOLIO_FILE = `${DATA_DIR}/paper-portfolio.json`;
 
 // Paper-trading parameters (mirror the on-chain Vault caps).
-const TRADE_SIZE_BASE = 0.001; // base tokens per paper trade (Vault max is 0.01)
+// tradeSizeBase / driftThresholdPct are operator-adjustable per cycle via
+// data/control.json (dashboard control panel) — always clamped to the
+// on-chain Vault caps (max trade 0.01, daily loss 0.02).
+const DEFAULT_TRADE_SIZE = 0.001; // base tokens per paper trade (Vault max is 0.01)
 const PAPER_DAILY_LOSS_LIMIT = 0.02; // base units, same conservative definition as the Vault
 const PAPER_START: Record<string, number> = {
   WHSK: 0.05,
@@ -96,10 +106,19 @@ async function main() {
   console.log(`Arbiter loop v1 — ${iterations} cycles x ${intervalSec}s, TWAP window ${TWAP_WINDOW}, threshold ±${DRIFT_THRESHOLD_PCT}%`);
   console.log(`NIM rationale: ${isNimAvailable() ? "available (key present)" : "UNAVAILABLE — rule-based fallback (no key in this session)"}`);
   console.log(`Paper portfolio start: ${JSON.stringify(portfolio)}`);
+  console.log(`Control plane: data/control.json read every cycle (pause / drift threshold / trade size / one-shot override)`);
 
   for (let cycle = 1; cycle <= iterations; cycle++) {
+    // Operator control, re-read every cycle. Values are clamped again here
+    // (defense in depth); trade size can never exceed the on-chain Vault
+    // maxTradeSize, and the Vault itself enforces the caps on-chain.
+    const control = loadControl();
+    const tradeSize = Math.min(control.tradeSizeBase || DEFAULT_TRADE_SIZE, VAULT_MAX_TRADE_SIZE);
     const { blockNumber, quotes } = await readAllPools();
     const ts = new Date().toISOString();
+    if (cycle === 1 || control.paused || control.override !== "NONE") {
+      console.log(`[${ts}] cycle ${cycle}: control ${describeControl(control)}`);
+    }
 
     // Record observations.
     for (const q of quotes) {
@@ -111,21 +130,30 @@ async function main() {
       (history[q.pool] ??= []).push(quotePerBase);
     }
 
-    // Evaluate each pool (decision logic lives in strategy.ts).
+    // Evaluate each pool (decision logic lives in strategy.ts). When the
+    // operator paused the loop, every pool HOLDs with a pause rationale —
+    // observations are still recorded, but nothing trades and NIM is not
+    // consulted (no decision to second-guess).
     type Candidate = { pool: string; base: string; quote: string; quotePerBase: number; action: "BUY" | "SELL" | "HOLD"; driftPct: number; score: number; rationale: string; source: "rules" | "nim" };
     const candidates: Candidate[] = [];
     for (const q of quotes) {
       const { base, quote, quotePerBase } = baseAndQuote(q);
-      const d = decide(q.pool, base, quote, history[q.pool], BigInt(q.liquidity));
+      if (control.paused) {
+        candidates.push({ pool: q.pool, base, quote, quotePerBase, action: "HOLD", driftPct: 0, score: 0, rationale: `${q.pool}: operator PAUSE — loop holding, no trades this cycle.`, source: "rules" });
+        continue;
+      }
+      const d = decide(q.pool, base, quote, history[q.pool], BigInt(q.liquidity), {
+        driftThresholdPct: control.driftThresholdPct,
+      });
       candidates.push({ pool: q.pool, base, quote, quotePerBase, action: d.action, driftPct: d.driftPct, score: d.score, rationale: d.rationale, source: "rules" });
       if (d.action !== "HOLD") signals++;
     }
 
     // NIM second opinion on the single most interesting candidate (largest
     // |drift|). On any NIM failure the rule rationale stands (source stays
-    // "rules") — the loop never blocks on the LLM.
+    // "rules") — the loop never blocks on the LLM. Skipped while paused.
     const top = [...candidates].sort((a, b) => Math.abs(b.driftPct) - Math.abs(a.driftPct))[0];
-    if (top) {
+    if (top && !control.paused) {
       const nim = await scoreWithNIM({
         pool: top.pool,
         base: top.base,
@@ -144,28 +172,47 @@ async function main() {
       }
     }
 
+    // One-shot operator override (consumed after this cycle, see below):
+    // BUY/SELL forces the top candidate to that action; HOLD forces no
+    // trade this cycle. The override is a paper-side steering input only —
+    // the on-chain Vault caps still bound any real trade.
+    let overrideApplied = false;
+    if (!control.paused && control.override !== "NONE" && top) {
+      overrideApplied = true;
+      if (control.override === "HOLD") {
+        for (const c of candidates) {
+          c.action = "HOLD";
+          c.rationale = `[OVERRIDE HOLD] ${c.rationale}`;
+        }
+      } else {
+        top.action = control.override; // "BUY" | "SELL" here
+        top.rationale = `[OVERRIDE ${control.override}] operator forced ${control.override} for this cycle. ` + top.rationale;
+        signals++;
+      }
+    }
+
     // Execute at most one paper trade: the highest-scored non-HOLD candidate.
     const tradable = candidates.filter((c) => c.action !== "HOLD").sort((a, b) => b.score - a.score);
     let executed: Candidate | null = null;
     if (tradable.length > 0) {
       const c = tradable[0];
       const paperLoss = Math.max(0, paperBaseSpent - paperBaseReceived);
-      const lossAfter = c.action === "SELL" ? paperLoss + TRADE_SIZE_BASE : paperLoss;
+      const lossAfter = c.action === "SELL" ? paperLoss + tradeSize : paperLoss;
       if (lossAfter > PAPER_DAILY_LOSS_LIMIT) {
         console.log(`[${ts}] cycle ${cycle}: SKIP ${c.pool} ${c.action} — paper daily loss ${lossAfter.toFixed(4)} would exceed ${PAPER_DAILY_LOSS_LIMIT}`);
-      } else if (c.action === "SELL" && (portfolio[c.base] ?? 0) < TRADE_SIZE_BASE) {
-        console.log(`[${ts}] cycle ${cycle}: SKIP ${c.pool} SELL — paper ${c.base} balance ${(portfolio[c.base] ?? 0).toFixed(4)} < ${TRADE_SIZE_BASE}`);
-      } else if (c.action === "BUY" && (portfolio[c.quote] ?? 0) < TRADE_SIZE_BASE * c.quotePerBase) {
-        console.log(`[${ts}] cycle ${cycle}: SKIP ${c.pool} BUY — paper ${c.quote} balance ${(portfolio[c.quote] ?? 0).toFixed(4)} < ${(TRADE_SIZE_BASE * c.quotePerBase).toFixed(4)}`);
+      } else if (c.action === "SELL" && (portfolio[c.base] ?? 0) < tradeSize) {
+        console.log(`[${ts}] cycle ${cycle}: SKIP ${c.pool} SELL — paper ${c.base} balance ${(portfolio[c.base] ?? 0).toFixed(4)} < ${tradeSize}`);
+      } else if (c.action === "BUY" && (portfolio[c.quote] ?? 0) < tradeSize * c.quotePerBase) {
+        console.log(`[${ts}] cycle ${cycle}: SKIP ${c.pool} BUY — paper ${c.quote} balance ${(portfolio[c.quote] ?? 0).toFixed(4)} < ${(tradeSize * c.quotePerBase).toFixed(4)}`);
       } else {
         if (c.action === "SELL") {
-          portfolio[c.base] -= TRADE_SIZE_BASE;
-          portfolio[c.quote] = (portfolio[c.quote] ?? 0) + TRADE_SIZE_BASE * c.quotePerBase;
-          paperBaseSpent += TRADE_SIZE_BASE;
+          portfolio[c.base] -= tradeSize;
+          portfolio[c.quote] = (portfolio[c.quote] ?? 0) + tradeSize * c.quotePerBase;
+          paperBaseSpent += tradeSize;
         } else {
-          portfolio[c.quote] -= TRADE_SIZE_BASE * c.quotePerBase;
-          portfolio[c.base] = (portfolio[c.base] ?? 0) + TRADE_SIZE_BASE;
-          paperBaseReceived += TRADE_SIZE_BASE;
+          portfolio[c.quote] -= tradeSize * c.quotePerBase;
+          portfolio[c.base] = (portfolio[c.base] ?? 0) + tradeSize;
+          paperBaseReceived += tradeSize;
         }
         trades++;
         executed = c;
@@ -185,21 +232,40 @@ async function main() {
           pool: c.pool,
           action: c.action,
           executed: done,
-          sizeBase: done ? TRADE_SIZE_BASE : 0,
+          sizeBase: done ? tradeSize : 0,
           priceQuotePerBase: c.quotePerBase,
           driftPct: Number(c.driftPct.toFixed(4)),
           score: Number(c.score.toFixed(1)),
           rationale: c.rationale,
           source: c.source,
+          control: { paused: control.paused, driftThresholdPct: control.driftThresholdPct, tradeSizeBase: tradeSize, override: control.override },
           paperPortfolio: done ? portfolio : undefined,
         }) + "\n",
       );
     }
 
+    // One-shot override is consumed after the cycle it applied to, so a
+    // forced BUY/SELL never repeats by accident. The consumption is logged
+    // in the operator command log for the dashboard to show.
+    if (overrideApplied) {
+      const fresh = loadControl();
+      fresh.override = "NONE";
+      fresh.updatedAt = new Date().toISOString();
+      fresh.updatedBy = "loop (override consumed)";
+      saveControl(fresh);
+      appendControlLog({
+        ts: fresh.updatedAt,
+        actor: "loop",
+        kind: "control",
+        summary: `override ${control.override} consumed on cycle ${cycle} — override reset to NONE`,
+      });
+    }
+
     console.log(
       `[${ts}] cycle ${cycle}/${iterations} block ${blockNumber}: ` +
         candidates.map((c) => `${c.pool} ${c.action} (${c.driftPct.toFixed(2)}%, ${c.score.toFixed(0)})`).join(" | ") +
-        (executed ? ` => PAPER TRADE ${executed.action} ${TRADE_SIZE_BASE} ${executed.base} @ ${executed.quotePerBase.toFixed(6)}` : ""),
+        (executed ? ` => PAPER TRADE ${executed.action} ${tradeSize} ${executed.base} @ ${executed.quotePerBase.toFixed(6)}` : "") +
+        (control.paused ? " [PAUSED]" : ""),
     );
 
     if (cycle < iterations) await sleep(intervalSec * 1000);
