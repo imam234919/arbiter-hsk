@@ -25,3 +25,10 @@ out/
 .DS_Store
 .vscode/
 .idea/
+
+# Demo video intermediates (raw shots, per-segment muxes, narration) — local only
+demo/shots/
+demo/seg*.mp4
+demo/audio/
+demo/loop-run.log
+demo/concat.txt
